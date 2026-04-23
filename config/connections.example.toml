@@ -1,0 +1,23 @@
+# Copy this file to ~/.config/es-query/connections.toml and fill in your ES connection.
+# Keep real credentials out of chat and source control.
+
+[profiles.dev]
+url = "http://127.0.0.1:9200"
+timeout = 30
+verify_ssl = true
+
+# Basic auth options:
+# username = "elastic"
+# password = "change-me"
+# Or read the password from an environment variable:
+# username = "elastic"
+# password_env = "ES_DEV_PASSWORD"
+
+# API key auth option:
+# api_key = "base64-api-key"
+# Or read the API key from an environment variable:
+# api_key_env = "ES_DEV_API_KEY"
+
+# Optional custom headers.
+# [profiles.dev.headers]
+# X-Example = "value"

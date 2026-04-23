@@ -1,0 +1,5 @@
+.DS_Store
+connections.toml
+*.log
+__pycache__/
+.venv/

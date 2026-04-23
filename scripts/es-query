@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""
+Read-only Elasticsearch query CLI.
+
+The tool intentionally exposes only safe read operations and uses Elasticsearch
+REST APIs directly instead of JDBC or Elasticsearch SQL.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import json
+import os
+import ssl
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
+    tomllib = None
+
+
+DEFAULT_CONFIG = Path.home() / ".config" / "es-query" / "connections.toml"
+DEFAULT_SIZE = 100
+DEFAULT_MAX_SIZE = 1000
+
+
+class EsQueryError(Exception):
+    """Expected user-facing CLI error."""
+
+
+def eprint(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
+def load_config(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        raise EsQueryError(
+            f"Config file not found: {path}\n"
+            "Create it from ~/.config/es-query/connections.example.toml or pass --config."
+        )
+    if tomllib is None:
+        raise EsQueryError("Python 3.11+ is required for TOML config parsing.")
+    try:
+        with path.open("rb") as handle:
+            data = tomllib.load(handle)
+    except tomllib.TOMLDecodeError as exc:
+        raise EsQueryError(f"Invalid TOML config: {exc}") from exc
+    if not isinstance(data, dict):
+        raise EsQueryError("Config root must be a TOML table.")
+    return data
+
+
+def profiles_from_config(config: dict[str, Any]) -> dict[str, Any]:
+    profiles = config.get("profiles")
+    if not isinstance(profiles, dict) or not profiles:
+        raise EsQueryError("Config must contain at least one [profiles.<name>] table.")
+    return profiles
+
+
+def redact_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    if not parsed.username and not parsed.password:
+        return url
+    host = parsed.hostname or ""
+    if parsed.port:
+        host = f"{host}:{parsed.port}"
+    return urllib.parse.urlunsplit((parsed.scheme, host, parsed.path, parsed.query, parsed.fragment))
+
+
+def get_profile(config: dict[str, Any], name: str) -> dict[str, Any]:
+    profiles = profiles_from_config(config)
+    profile = profiles.get(name)
+    if not isinstance(profile, dict):
+        available = ", ".join(sorted(profiles))
+        raise EsQueryError(f"Profile '{name}' not found. Available profiles: {available}")
+    if "url" not in profile:
+        raise EsQueryError(f"Profile '{name}' is missing required field: url")
+    return profile
+
+
+def parse_bool(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def make_ssl_context(profile: dict[str, Any]) -> ssl.SSLContext | None:
+    verify_ssl = parse_bool(profile.get("verify_ssl"), True)
+    if verify_ssl:
+        return None
+    return ssl._create_unverified_context()
+
+
+def auth_header(profile: dict[str, Any]) -> str | None:
+    api_key = profile.get("api_key") or os.environ.get(str(profile.get("api_key_env", "")))
+    if api_key:
+        return f"ApiKey {api_key}"
+
+    username = profile.get("username")
+    password = profile.get("password")
+    password_env = profile.get("password_env")
+    if password_env and not password:
+        password = os.environ.get(str(password_env))
+    if username and password is None and parse_bool(profile.get("prompt_password"), False):
+        password = getpass.getpass(f"Password for {username}: ")
+    if username and password is not None:
+        token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+        return f"Basic {token}"
+    return None
+
+
+def profile_headers(profile: dict[str, Any]) -> dict[str, str]:
+    headers = {"Accept": "application/json"}
+    configured = profile.get("headers")
+    if isinstance(configured, dict):
+        for key, value in configured.items():
+            if value is not None:
+                headers[str(key)] = str(value)
+    auth = auth_header(profile)
+    if auth:
+        headers["Authorization"] = auth
+    return headers
+
+
+def base_url(profile: dict[str, Any]) -> str:
+    url = str(profile["url"]).rstrip("/")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in {"http", "https"}:
+        raise EsQueryError("Profile url must start with http:// or https://")
+    return url
+
+
+def url_join(base: str, path: str, params: dict[str, Any] | None = None) -> str:
+    path = path.lstrip("/")
+    url = f"{base}/{path}" if path else base
+    if params:
+        clean_params = {k: v for k, v in params.items() if v is not None}
+        if clean_params:
+            url = f"{url}?{urllib.parse.urlencode(clean_params)}"
+    return url
+
+
+def request_json(
+    profile: dict[str, Any],
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+    params: dict[str, Any] | None = None,
+) -> Any:
+    if method.upper() not in {"GET", "POST"}:
+        raise EsQueryError("Only GET and POST read requests are supported.")
+    data = None
+    headers = profile_headers(profile)
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    timeout = float(profile.get("timeout", 30))
+    req = urllib.request.Request(
+        url_join(base_url(profile), path, params),
+        data=data,
+        headers=headers,
+        method=method.upper(),
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=make_ssl_context(profile)) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        raise EsQueryError(f"Elasticsearch HTTP {exc.code}: {raw}") from exc
+    except urllib.error.URLError as exc:
+        raise EsQueryError(f"Connection failed: {exc.reason}") from exc
+
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def load_query_body(query: str | None) -> dict[str, Any]:
+    if not query:
+        return {}
+    if query == "-":
+        text = sys.stdin.read()
+    else:
+        text = Path(query).read_text(encoding="utf-8")
+    try:
+        body = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise EsQueryError(f"Invalid JSON query body: {exc}") from exc
+    if not isinstance(body, dict):
+        raise EsQueryError("Query body must be a JSON object.")
+    return body
+
+
+def enforce_size_limit(body: dict[str, Any], size: int | None, max_size: int, allow_large: bool) -> dict[str, Any]:
+    result = dict(body)
+    requested = result.get("size", size if size is not None else DEFAULT_SIZE)
+    try:
+        requested_int = int(requested)
+    except (TypeError, ValueError) as exc:
+        raise EsQueryError("size must be an integer.") from exc
+    if requested_int < 0:
+        raise EsQueryError("size must be >= 0.")
+    if requested_int > max_size and not allow_large:
+        raise EsQueryError(f"Requested size {requested_int} exceeds max-size {max_size}. Use --allow-large to override.")
+    result["size"] = requested_int
+    return result
+
+
+def print_json(data: Any, output: str | None = None) -> None:
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    if output:
+        Path(output).write_text(text + "\n", encoding="utf-8")
+        eprint(f"Wrote {output}")
+    else:
+        print(text)
+
+
+def command_profiles(args: argparse.Namespace) -> None:
+    config = load_config(Path(args.config))
+    rows = []
+    for name, profile in sorted(profiles_from_config(config).items()):
+        if isinstance(profile, dict):
+            rows.append({"name": name, "url": redact_url(str(profile.get("url", "")))})
+    print_json(rows, args.output)
+
+
+def command_ping(args: argparse.Namespace) -> None:
+    profile = get_profile(load_config(Path(args.config)), args.profile)
+    print_json(request_json(profile, "GET", ""), args.output)
+
+
+def command_license(args: argparse.Namespace) -> None:
+    profile = get_profile(load_config(Path(args.config)), args.profile)
+    print_json(request_json(profile, "GET", "_license"), args.output)
+
+
+def command_indices(args: argparse.Namespace) -> None:
+    profile = get_profile(load_config(Path(args.config)), args.profile)
+    params = {"format": "json"}
+    data = request_json(profile, "GET", "_cat/indices", params=params)
+    print_json(data, args.output)
+
+
+def command_aliases(args: argparse.Namespace) -> None:
+    profile = get_profile(load_config(Path(args.config)), args.profile)
+    params = {"format": "json"}
+    data = request_json(profile, "GET", "_cat/aliases", params=params)
+    print_json(data, args.output)
+
+
+def command_mapping(args: argparse.Namespace) -> None:
+    profile = get_profile(load_config(Path(args.config)), args.profile)
+    index = urllib.parse.quote(args.index, safe=",*")
+    print_json(request_json(profile, "GET", f"{index}/_mapping"), args.output)
+
+
+def command_get(args: argparse.Namespace) -> None:
+    profile = get_profile(load_config(Path(args.config)), args.profile)
+    index = urllib.parse.quote(args.index, safe="")
+    doc_id = urllib.parse.quote(args.id, safe="")
+    print_json(request_json(profile, "GET", f"{index}/_doc/{doc_id}"), args.output)
+
+
+def command_count(args: argparse.Namespace) -> None:
+    profile = get_profile(load_config(Path(args.config)), args.profile)
+    body = load_query_body(args.query)
+    index = urllib.parse.quote(args.index, safe=",*")
+    print_json(request_json(profile, "GET", f"{index}/_count", body=body), args.output)
+
+
+def command_search(args: argparse.Namespace) -> None:
+    profile = get_profile(load_config(Path(args.config)), args.profile)
+    body = load_query_body(args.query)
+    body = enforce_size_limit(body, args.size, args.max_size, args.allow_large)
+    index = urllib.parse.quote(args.index, safe=",*")
+    print_json(request_json(profile, "GET", f"{index}/_search", body=body), args.output)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Read-only Elasticsearch REST query CLI.")
+    parser.add_argument(
+        "-c",
+        "--config",
+        default=os.environ.get("ES_QUERY_CONFIG", str(DEFAULT_CONFIG)),
+        help=f"connections.toml path (default: {DEFAULT_CONFIG})",
+    )
+    parser.add_argument("-p", "--profile", default=os.environ.get("ES_QUERY_PROFILE", "dev"), help="profile name")
+    parser.add_argument("-o", "--output", help="write JSON output to file")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    profiles = subparsers.add_parser("profiles", help="list configured profiles without secrets")
+    profiles.set_defaults(func=command_profiles)
+
+    ping = subparsers.add_parser("ping", help="GET /")
+    ping.set_defaults(func=command_ping)
+
+    license_parser = subparsers.add_parser("license", help="GET /_license")
+    license_parser.set_defaults(func=command_license)
+
+    indices = subparsers.add_parser("indices", help="list indices via _cat/indices")
+    indices.set_defaults(func=command_indices)
+
+    aliases = subparsers.add_parser("aliases", help="list aliases via _cat/aliases")
+    aliases.set_defaults(func=command_aliases)
+
+    mapping = subparsers.add_parser("mapping", help="show index mapping")
+    mapping.add_argument("index", help="index, alias, comma list, or wildcard")
+    mapping.set_defaults(func=command_mapping)
+
+    get = subparsers.add_parser("get", help="get a document by id")
+    get.add_argument("index", help="index or alias")
+    get.add_argument("id", help="document id")
+    get.set_defaults(func=command_get)
+
+    count = subparsers.add_parser("count", help="count documents using an optional DSL body")
+    count.add_argument("index", help="index, alias, comma list, or wildcard")
+    count.add_argument("-q", "--query", help="JSON DSL file path, or '-' for stdin")
+    count.set_defaults(func=command_count)
+
+    search = subparsers.add_parser("search", help="search documents using an optional DSL body")
+    search.add_argument("index", help="index, alias, comma list, or wildcard")
+    search.add_argument("-q", "--query", help="JSON DSL file path, or '-' for stdin")
+    search.add_argument("--size", type=int, help=f"default size when query omits size (default: {DEFAULT_SIZE})")
+    search.add_argument("--max-size", type=int, default=DEFAULT_MAX_SIZE, help=f"safety limit (default: {DEFAULT_MAX_SIZE})")
+    search.add_argument("--allow-large", action="store_true", help="allow size larger than --max-size")
+    search.set_defaults(func=command_search)
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        args.func(args)
+    except EsQueryError as exc:
+        eprint(f"error: {exc}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
